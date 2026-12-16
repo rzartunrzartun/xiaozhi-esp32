@@ -309,11 +309,26 @@ private:
         return gpio_get_level(SENSOR_CHAT_TOUCH_PIN) == 1;
     }
 
+    void StartNetworkServicesIfReady() {
+        if (services_started_) {
+            return;
+        }
+        std::string ip = GetLocalIpString();
+        if (ip == "0.0.0.0") {
+            return;
+        }
+        services_started_ = true;
+        RegisterMcpTools();
+        StartWebServer();
+    }
+
     static void AutoDriveTask(void* arg) {
         CompactWifiBoardS3Cam* self = static_cast<CompactWifiBoardS3Cam*>(arg);
         bool chat_touch_prev = false;
 
         while (true) {
+            self->StartNetworkServicesIfReady();
+
             bool chat_touch_now = self->IsChatTouchPressed();
             if (chat_touch_now && !chat_touch_prev) {
                 Application::GetInstance().ToggleChatState();
@@ -687,16 +702,6 @@ private:
         display_ = new SpiLcdDisplay(panel_io, panel,
             DISPLAY_WIDTH, DISPLAY_HEIGHT, 0, 0,
             DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
-    }
-
-protected:
-    virtual void OnNetworkConnected() override {
-        WifiBoard::OnNetworkConnected();
-        if (!services_started_) {
-            services_started_ = true;
-            RegisterMcpTools();
-            StartWebServer();
-        }
     }
 
 public:

@@ -304,8 +304,8 @@ private:
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
-            if (app.GetDeviceState() == kDeviceStateStarting && !WifiBoard::IsNetworkReady()) {
-                ResetWifiConfiguration();
+            if (app.GetDeviceState() == kDeviceStateStarting) {
+                Board::GetInstance().ResetWifiConfiguration();
             }
             app.ToggleChatState();
         });

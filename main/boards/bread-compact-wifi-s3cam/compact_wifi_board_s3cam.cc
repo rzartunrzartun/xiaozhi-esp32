@@ -10,6 +10,8 @@
 #include "assets/lang_config.h"
 
 #include <driver/gpio.h>
+#include <driver/sdspi_host.h>
+#include <driver/spi_common.h>
 #include <esp_camera.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_vendor.h>
@@ -17,7 +19,9 @@
 #include <esp_timer.h>
 #include <esp_http_server.h>
 #include <esp_netif.h>
+#include <esp_vfs_fat.h>
 #include <esp_wifi.h>
+#include <sdmmc_cmd.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <cstring>
@@ -26,6 +30,7 @@
 #include <string>
 
 #define TAG "CompactWifiBoardS3Cam"
+#define SD_MOUNT_POINT "/sdcard"
 
 #ifndef SENSOR_TOUCH_PIN
 #define SENSOR_TOUCH_PIN GPIO_NUM_NC
@@ -36,7 +41,11 @@
 #endif
 
 #ifndef CAMERA_FLASH_PIN
-#define CAMERA_FLASH_PIN GPIO_NUM_4
+#define CAMERA_FLASH_PIN GPIO_NUM_NC
+#endif
+
+#ifndef SD_CARD_CS_PIN
+#define SD_CARD_CS_PIN GPIO_NUM_NC
 #endif
 
 class CompactWifiBoardS3Cam : public WifiBoard {
@@ -45,8 +54,11 @@ private:
     LcdDisplay* display_ = nullptr;
     httpd_handle_t server_ = nullptr;
     TaskHandle_t auto_drive_task_ = nullptr;
+    sdmmc_card_t* sd_card_ = nullptr;
     bool services_started_ = false;
     bool camera_ready_ = false;
+    bool sd_ready_ = false;
+    int capture_index_ = 0;
 
     volatile bool flash_enabled_ = false;
     volatile bool motor_power_enabled_ = true;
@@ -92,6 +104,7 @@ private:
 
     void InitFlashPin() {
         if (!IsValidGpio(CAMERA_FLASH_PIN)) {
+            flash_enabled_ = false;
             return;
         }
         SafeGpioSet(CAMERA_FLASH_PIN, 0);
@@ -108,11 +121,83 @@ private:
 
     void SetFlashEnabled(bool enabled) {
         flash_enabled_ = enabled;
+        if (!IsValidGpio(CAMERA_FLASH_PIN)) {
+            snprintf(last_status_, sizeof(last_status_), enabled ? "Flash ON (No Pin)" : "Flash OFF");
+            return;
+        }
         SafeGpioSet(CAMERA_FLASH_PIN, enabled ? 1 : 0);
         snprintf(last_status_, sizeof(last_status_), enabled ? "Flash ON" : "Flash OFF");
     }
 
+    void InitSdCard() {
+        sd_ready_ = false;
+        if (!IsValidGpio(SD_CARD_CS_PIN) || !IsValidGpio(DISPLAY_MOSI_PIN) || !IsValidGpio(DISPLAY_CLK_PIN)) {
+            ESP_LOGI(TAG, "SD card CS pin not set; skipping SD mount");
+            return;
+        }
+
+        esp_vfs_fat_sdmmc_mount_config_t mount_config = {};
+        mount_config.format_if_mount_failed = false;
+        mount_config.max_files = 4;
+        mount_config.allocation_unit_size = 16 * 1024;
+
+        sdmmc_host_t host = SDSPI_HOST_DEFAULT();
+        host.slot = SPI2_HOST;
+
+        sdspi_device_config_t slot_config = SDSPI_DEVICE_CONFIG_DEFAULT();
+        slot_config.gpio_cs = SD_CARD_CS_PIN;
+        slot_config.host_id = static_cast<spi_host_device_t>(host.slot);
+
+        esp_err_t ret = esp_vfs_fat_sdspi_mount(SD_MOUNT_POINT, &host, &slot_config, &mount_config, &sd_card_);
+        if (ret == ESP_OK) {
+            sd_ready_ = true;
+            ESP_LOGI(TAG, "SD card mounted at %s", SD_MOUNT_POINT);
+        } else {
+            sd_ready_ = false;
+            ESP_LOGW(TAG, "SD card mount skipped/failed: 0x%x", ret);
+        }
+    }
+
+    void SaveSnapshotToSdIfReady(const camera_fb_t* fb) {
+        if (!sd_ready_ || fb == nullptr || fb->buf == nullptr || fb->len == 0) {
+            return;
+        }
+        capture_index_++;
+        char path[64];
+        snprintf(path, sizeof(path), "%s/cap_%04d.jpg", SD_MOUNT_POINT, capture_index_);
+        FILE* f = fopen(path, "wb");
+        if (f != nullptr) {
+            fwrite(fb->buf, 1, fb->len, f);
+            fclose(f);
+        }
+    }
+
+    bool HasRequiredCameraPins() {
+#if defined(CAMERA_PIN_D0) && defined(CAMERA_PIN_D1) && defined(CAMERA_PIN_D2) && \
+    defined(CAMERA_PIN_D3) && defined(CAMERA_PIN_D4) && defined(CAMERA_PIN_D5) && \
+    defined(CAMERA_PIN_D6) && defined(CAMERA_PIN_D7) && defined(CAMERA_PIN_XCLK) && \
+    defined(CAMERA_PIN_PCLK) && defined(CAMERA_PIN_VSYNC) && defined(CAMERA_PIN_HREF) && \
+    defined(CAMERA_PIN_SIOD) && defined(CAMERA_PIN_SIOC)
+        return IsValidGpio(CAMERA_PIN_D0) && IsValidGpio(CAMERA_PIN_D1) &&
+               IsValidGpio(CAMERA_PIN_D2) && IsValidGpio(CAMERA_PIN_D3) &&
+               IsValidGpio(CAMERA_PIN_D4) && IsValidGpio(CAMERA_PIN_D5) &&
+               IsValidGpio(CAMERA_PIN_D6) && IsValidGpio(CAMERA_PIN_D7) &&
+               IsValidGpio(CAMERA_PIN_XCLK) && IsValidGpio(CAMERA_PIN_PCLK) &&
+               IsValidGpio(CAMERA_PIN_VSYNC) && IsValidGpio(CAMERA_PIN_HREF) &&
+               IsValidGpio(CAMERA_PIN_SIOD) && IsValidGpio(CAMERA_PIN_SIOC);
+#else
+        return false;
+#endif
+    }
+
     void InitCamera() {
+        camera_ready_ = false;
+        if (!HasRequiredCameraPins()) {
+            ESP_LOGW(TAG, "Camera pins not assigned in config.h; keeping camera safely disabled");
+            SafeGpioSet(CAMERA_FLASH_PIN, 0);
+            return;
+        }
+
 #if defined(CAMERA_PIN_D0) && defined(CAMERA_PIN_XCLK)
         camera_config_t config = {};
         config.ledc_channel = LEDC_CHANNEL_1;
@@ -155,11 +240,9 @@ private:
             camera_ready_ = false;
             ESP_LOGW(TAG, "Camera init failed: 0x%x", err);
         }
-#else
-        camera_ready_ = false;
-        ESP_LOGW(TAG, "Camera pins not defined in config.h");
 #endif
-        SetFlashEnabled(false);
+        SafeGpioSet(CAMERA_FLASH_PIN, 0);
+        flash_enabled_ = false;
     }
 
     void SetMotorSystemEnabled(bool enabled) {
@@ -351,6 +434,7 @@ private:
                     strcmp(self->last_status_, "Motor ON (Ready)") != 0 &&
                     strcmp(self->last_status_, "Flash ON") != 0 &&
                     strcmp(self->last_status_, "Flash OFF") != 0 &&
+                    strcmp(self->last_status_, "Flash ON (No Pin)") != 0 &&
                     strcmp(self->last_status_, "Touch Stop") != 0 &&
                     (esp_timer_get_time() - self->last_manual_cmd_us_) > 2000000LL) {
                     self->MotorStop();
@@ -454,7 +538,7 @@ private:
             "</style></head><body>"
             "<h3>ESP32-S3 Robot Control</h3>"
             "<p>Flash: <b id='fstat'>%s</b> | Motor: <b id='mstat'>%s</b> | Status: <b id='st'>%s</b></p>"
-            "<p>Auto: <b>%s</b> | Cam: <b>%s</b> | US: <b>%.1f cm</b> | IR: <b>%s</b> | Radar: <b>%s</b></p>"
+            "<p>Auto: <b>%s</b> | Cam: <b>%s</b> | SD: <b>%s</b> | US: <b>%.1f cm</b> | IR: <b>%s</b> | Radar: <b>%s</b></p>"
             "<p>StopTouch: <b>%s</b> | ChatTouch: <b>%s</b></p>"
             "<div>"
             "<button class='on' onclick=\"cmd('flash=on')\">Flash ON</button>"
@@ -501,6 +585,7 @@ private:
             self->last_status_,
             self->auto_drive_enabled_ ? "ON" : "OFF",
             self->camera_ready_ ? "READY" : "OFF",
+            self->sd_ready_ ? "READY" : "OFF",
             dist_cm,
             ir ? "BLOCK" : "CLEAR",
             radar ? "MOTION" : "NONE",
@@ -525,6 +610,8 @@ private:
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Camera capture failed");
             return ESP_FAIL;
         }
+
+        self->SaveSnapshotToSdIfReady(fb);
 
         httpd_resp_set_type(req, "image/jpeg");
         httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
@@ -710,6 +797,7 @@ public:
         InitRobotPins();
         InitCamera();
         InitializeDisplay();
+        InitSdCard();
         InitializeButtons();
     }
 

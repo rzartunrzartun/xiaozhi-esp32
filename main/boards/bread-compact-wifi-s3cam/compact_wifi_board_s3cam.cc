@@ -23,6 +23,14 @@
 
 #define TAG "CompactWifiBoardS3Cam"
 
+#ifndef SENSOR_TOUCH_PIN
+#define SENSOR_TOUCH_PIN GPIO_NUM_NC
+#endif
+
+#ifndef SENSOR_CHAT_TOUCH_PIN
+#define SENSOR_CHAT_TOUCH_PIN GPIO_NUM_NC
+#endif
+
 class CompactWifiBoardS3Cam : public WifiBoard {
 private:
     Button boot_button_;
@@ -32,6 +40,7 @@ private:
 
     volatile bool auto_drive_enabled_ = false;
     volatile int current_speed_ = 180;
+    volatile int64_t last_manual_cmd_us_ = 0;
     char last_status_[64] = "Idle";
 
     static inline bool IsValidGpio(gpio_num_t pin) {
@@ -51,11 +60,8 @@ private:
         }
     }
 
-    static inline int SafeGpioGet(gpio_num_t pin, int fallback = 1) {
-        if (IsValidGpio(pin)) {
-            return gpio_get_level(pin);
-        }
-        return fallback;
+    void MarkManualCommand() {
+        last_manual_cmd_us_ = esp_timer_get_time();
     }
 
     void MotorStop() {
@@ -139,10 +145,54 @@ private:
         return gpio_get_level(SENSOR_IR_PIN) == 0;
     }
 
+    bool IsRadarMotionDetected() {
+        if (!IsValidGpio(SENSOR_RADAR_PIN)) {
+            return false;
+        }
+        return gpio_get_level(SENSOR_RADAR_PIN) == 1;
+    }
+
+    bool IsTouchPressed() {
+        if (!IsValidGpio(SENSOR_TOUCH_PIN)) {
+            return false;
+        }
+        return gpio_get_level(SENSOR_TOUCH_PIN) == 1;
+    }
+
+    bool IsChatTouchPressed() {
+        if (!IsValidGpio(SENSOR_CHAT_TOUCH_PIN)) {
+            return false;
+        }
+        return gpio_get_level(SENSOR_CHAT_TOUCH_PIN) == 1;
+    }
+
     static void AutoDriveTask(void* arg) {
         CompactWifiBoardS3Cam* self = static_cast<CompactWifiBoardS3Cam*>(arg);
+        bool chat_touch_prev = false;
+
         while (true) {
-            if (self->auto_drive_enabled_) {
+            bool chat_touch_now = self->IsChatTouchPressed();
+            if (chat_touch_now && !chat_touch_prev) {
+                Application::GetInstance().ToggleChatState();
+                vTaskDelay(pdMS_TO_TICKS(200));
+            }
+            chat_touch_prev = chat_touch_now;
+
+            if (self->IsTouchPressed()) {
+                self->auto_drive_enabled_ = false;
+                self->MotorStop();
+                snprintf(self->last_status_, sizeof(self->last_status_), "Touch Stop");
+                vTaskDelay(pdMS_TO_TICKS(250));
+            } else if (!self->auto_drive_enabled_) {
+                if (self->last_manual_cmd_us_ > 0 &&
+                    strcmp(self->last_status_, "Stopped") != 0 &&
+                    strcmp(self->last_status_, "Idle") != 0 &&
+                    strcmp(self->last_status_, "Touch Stop") != 0 &&
+                    (esp_timer_get_time() - self->last_manual_cmd_us_) > 2000000LL) {
+                    self->MotorStop();
+                    self->last_manual_cmd_us_ = 0;
+                }
+            } else {
                 float dist_cm = self->ReadUltrasonicCm();
                 bool ir_blocked = self->IsIrObstacleDetected();
 
@@ -185,6 +235,8 @@ private:
         in_mask |= GpioMask(SENSOR_IR_PIN);
         in_mask |= GpioMask(SENSOR_US_ECHO_PIN);
         in_mask |= GpioMask(SENSOR_RADAR_PIN);
+        in_mask |= GpioMask(SENSOR_TOUCH_PIN);
+        in_mask |= GpioMask(SENSOR_CHAT_TOUCH_PIN);
 
         if (in_mask != 0) {
             gpio_config_t in_conf = {};
@@ -202,12 +254,19 @@ private:
 
     static esp_err_t RootGetHandler(httpd_req_t* req) {
         CompactWifiBoardS3Cam* self = static_cast<CompactWifiBoardS3Cam*>(req->user_ctx);
-        char html[1024];
+        float dist_cm = self->ReadUltrasonicCm();
+        bool ir = self->IsIrObstacleDetected();
+        bool radar = self->IsRadarMotionDetected();
+        bool touch = self->IsTouchPressed();
+        bool chat_touch = self->IsChatTouchPressed();
+
+        char html[2048];
         snprintf(html, sizeof(html),
             "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
             "<title>ESP32-S3 Robot Control</title></head><body>"
             "<h3>ESP32-S3 Robot Control</h3>"
             "<p>Status: <b>%s</b> | Auto: <b>%s</b></p>"
+            "<p>US: <b>%.1f cm</b> | IR: <b>%s</b> | Radar: <b>%s</b> | StopTouch: <b>%s</b> | ChatTouch: <b>%s</b></p>"
             "<button onclick=\"fetch('/cmd?go=fwd')\">Forward</button> "
             "<button onclick=\"fetch('/cmd?go=back')\">Backward</button><br><br>"
             "<button onclick=\"fetch('/cmd?go=left')\">Left</button> "
@@ -217,7 +276,12 @@ private:
             "<button onclick=\"fetch('/cmd?auto=0')\">Auto OFF</button>"
             "</body></html>",
             self->last_status_,
-            self->auto_drive_enabled_ ? "ON" : "OFF");
+            self->auto_drive_enabled_ ? "ON" : "OFF",
+            dist_cm,
+            ir ? "BLOCK" : "CLEAR",
+            radar ? "MOTION" : "NONE",
+            touch ? "TOUCHED" : "IDLE",
+            chat_touch ? "TOUCHED" : "IDLE");
         httpd_resp_set_type(req, "text/html");
         return httpd_resp_send(req, html, HTTPD_RESP_USE_STRLEN);
     }
@@ -235,6 +299,7 @@ private:
             }
             if (httpd_query_key_value(query, "go", val, sizeof(val)) == ESP_OK) {
                 self->auto_drive_enabled_ = false;
+                self->MarkManualCommand();
                 if (strcmp(val, "fwd") == 0) self->MotorForward();
                 else if (strcmp(val, "back") == 0) self->MotorBackward();
                 else if (strcmp(val, "left") == 0) self->MotorTurnLeft();
@@ -286,6 +351,7 @@ private:
                 if (ms > 2000) ms = 2000;
 
                 auto_drive_enabled_ = false;
+                MarkManualCommand();
                 if (action == "forward") MotorForward();
                 else if (action == "backward") MotorBackward();
                 else if (action == "left") MotorTurnLeft();

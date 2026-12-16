@@ -432,7 +432,7 @@ public:
         InitializeDisplay();
         InitializeButtons();
         RegisterMcpTools();
-        StartWebServer();
+        // StartWebServer();
     }
 
     virtual AudioCodec* GetAudioCodec() override {

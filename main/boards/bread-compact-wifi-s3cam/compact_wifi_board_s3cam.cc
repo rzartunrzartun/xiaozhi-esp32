@@ -431,7 +431,7 @@ public:
         InitRobotPins();
         InitializeDisplay();
         InitializeButtons();
-        RegisterMcpTools();
+        // RegisterMcpTools();
         // StartWebServer();
     }
 

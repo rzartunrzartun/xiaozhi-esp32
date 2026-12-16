@@ -260,8 +260,12 @@ private:
         bool touch = self->IsTouchPressed();
         bool chat_touch = self->IsChatTouchPressed();
 
-        char html[2048];
-        snprintf(html, sizeof(html),
+        char* html = static_cast<char*>(malloc(2048));
+        if (!html) {
+            return ESP_ERR_NO_MEM;
+        }
+
+        snprintf(html, 2048,
             "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
             "<title>ESP32-S3 Robot Control</title></head><body>"
             "<h3>ESP32-S3 Robot Control</h3>"
@@ -282,8 +286,11 @@ private:
             radar ? "MOTION" : "NONE",
             touch ? "TOUCHED" : "IDLE",
             chat_touch ? "TOUCHED" : "IDLE");
+
         httpd_resp_set_type(req, "text/html");
-        return httpd_resp_send(req, html, HTTPD_RESP_USE_STRLEN);
+        esp_err_t err = httpd_resp_send(req, html, HTTPD_RESP_USE_STRLEN);
+        free(html);
+        return err;
     }
 
     static esp_err_t CmdGetHandler(httpd_req_t* req) {

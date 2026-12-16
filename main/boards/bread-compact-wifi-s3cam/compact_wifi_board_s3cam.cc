@@ -10,16 +10,20 @@
 #include "assets/lang_config.h"
 
 #include <driver/gpio.h>
+#include <esp_camera.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_vendor.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <esp_http_server.h>
+#include <esp_netif.h>
+#include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 #define TAG "CompactWifiBoardS3Cam"
 
@@ -31,13 +35,21 @@
 #define SENSOR_CHAT_TOUCH_PIN GPIO_NUM_NC
 #endif
 
+#ifndef CAMERA_FLASH_PIN
+#define CAMERA_FLASH_PIN GPIO_NUM_4
+#endif
+
 class CompactWifiBoardS3Cam : public WifiBoard {
 private:
     Button boot_button_;
     LcdDisplay* display_ = nullptr;
     httpd_handle_t server_ = nullptr;
     TaskHandle_t auto_drive_task_ = nullptr;
+    bool services_started_ = false;
+    bool camera_ready_ = false;
 
+    volatile bool flash_enabled_ = false;
+    volatile bool motor_power_enabled_ = true;
     volatile bool auto_drive_enabled_ = false;
     volatile int current_speed_ = 180;
     volatile int64_t last_manual_cmd_us_ = 0;
@@ -64,7 +76,122 @@ private:
         last_manual_cmd_us_ = esp_timer_get_time();
     }
 
+    std::string GetLocalIpString() {
+        esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        if (!netif) {
+            return "0.0.0.0";
+        }
+        esp_netif_ip_info_t ip_info;
+        if (esp_netif_get_ip_info(netif, &ip_info) != ESP_OK || ip_info.ip.addr == 0) {
+            return "0.0.0.0";
+        }
+        char buf[32];
+        snprintf(buf, sizeof(buf), IPSTR, IP2STR(&ip_info.ip));
+        return std::string(buf);
+    }
+
+    void InitFlashPin() {
+        if (!IsValidGpio(CAMERA_FLASH_PIN)) {
+            return;
+        }
+        SafeGpioSet(CAMERA_FLASH_PIN, 0);
+        gpio_config_t conf = {};
+        conf.pin_bit_mask = GpioMask(CAMERA_FLASH_PIN);
+        conf.mode = GPIO_MODE_OUTPUT;
+        conf.pull_up_en = GPIO_PULLUP_DISABLE;
+        conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        conf.intr_type = GPIO_INTR_DISABLE;
+        gpio_config(&conf);
+        SafeGpioSet(CAMERA_FLASH_PIN, 0);
+        flash_enabled_ = false;
+    }
+
+    void SetFlashEnabled(bool enabled) {
+        flash_enabled_ = enabled;
+        SafeGpioSet(CAMERA_FLASH_PIN, enabled ? 1 : 0);
+        snprintf(last_status_, sizeof(last_status_), enabled ? "Flash ON" : "Flash OFF");
+    }
+
+    void InitCamera() {
+#if defined(CAMERA_PIN_D0) && defined(CAMERA_PIN_XCLK)
+        camera_config_t config = {};
+        config.ledc_channel = LEDC_CHANNEL_1;
+        config.ledc_timer = LEDC_TIMER_1;
+        config.pin_d0 = CAMERA_PIN_D0;
+        config.pin_d1 = CAMERA_PIN_D1;
+        config.pin_d2 = CAMERA_PIN_D2;
+        config.pin_d3 = CAMERA_PIN_D3;
+        config.pin_d4 = CAMERA_PIN_D4;
+        config.pin_d5 = CAMERA_PIN_D5;
+        config.pin_d6 = CAMERA_PIN_D6;
+        config.pin_d7 = CAMERA_PIN_D7;
+        config.pin_xclk = CAMERA_PIN_XCLK;
+        config.pin_pclk = CAMERA_PIN_PCLK;
+        config.pin_vsync = CAMERA_PIN_VSYNC;
+        config.pin_href = CAMERA_PIN_HREF;
+        config.pin_sccb_sda = CAMERA_PIN_SIOD;
+        config.pin_sccb_scl = CAMERA_PIN_SIOC;
+        config.pin_pwdn = CAMERA_PIN_PWDN;
+        config.pin_reset = CAMERA_PIN_RESET;
+        config.xclk_freq_hz = 20000000;
+        config.pixel_format = PIXFORMAT_JPEG;
+        config.frame_size = FRAMESIZE_QVGA;
+        config.jpeg_quality = 14;
+        config.fb_count = 2;
+        config.fb_location = CAMERA_FB_IN_PSRAM;
+        config.grab_mode = CAMERA_GRAB_LATEST;
+
+        esp_err_t err = esp_camera_init(&config);
+        if (err == ESP_OK) {
+            camera_ready_ = true;
+            sensor_t* s = esp_camera_sensor_get();
+            if (s != nullptr && s->id.PID == OV3660_PID) {
+                s->set_vflip(s, 1);
+                s->set_brightness(s, 1);
+                s->set_saturation(s, -2);
+            }
+            ESP_LOGI(TAG, "Camera initialized successfully");
+        } else {
+            camera_ready_ = false;
+            ESP_LOGW(TAG, "Camera init failed: 0x%x", err);
+        }
+#else
+        camera_ready_ = false;
+        ESP_LOGW(TAG, "Camera pins not defined in config.h");
+#endif
+        SetFlashEnabled(false);
+    }
+
+    void SetMotorSystemEnabled(bool enabled) {
+        motor_power_enabled_ = enabled;
+        if (!enabled) {
+            auto_drive_enabled_ = false;
+            SafeGpioSet(MOTOR_AIN1_PIN, 0);
+            SafeGpioSet(MOTOR_AIN2_PIN, 0);
+            SafeGpioSet(MOTOR_BIN1_PIN, 0);
+            SafeGpioSet(MOTOR_BIN2_PIN, 0);
+            SafeGpioSet(MOTOR_STBY_PIN, 0);
+            snprintf(last_status_, sizeof(last_status_), "Motor OFF");
+        } else {
+            SafeGpioSet(MOTOR_STBY_PIN, 1);
+            SafeGpioSet(MOTOR_AIN1_PIN, 0);
+            SafeGpioSet(MOTOR_AIN2_PIN, 0);
+            SafeGpioSet(MOTOR_BIN1_PIN, 0);
+            SafeGpioSet(MOTOR_BIN2_PIN, 0);
+            snprintf(last_status_, sizeof(last_status_), "Motor ON (Ready)");
+        }
+    }
+
     void MotorStop() {
+        if (!motor_power_enabled_) {
+            SafeGpioSet(MOTOR_AIN1_PIN, 0);
+            SafeGpioSet(MOTOR_AIN2_PIN, 0);
+            SafeGpioSet(MOTOR_BIN1_PIN, 0);
+            SafeGpioSet(MOTOR_BIN2_PIN, 0);
+            SafeGpioSet(MOTOR_STBY_PIN, 0);
+            snprintf(last_status_, sizeof(last_status_), "Motor OFF");
+            return;
+        }
         SafeGpioSet(MOTOR_STBY_PIN, 1);
         SafeGpioSet(MOTOR_AIN1_PIN, 0);
         SafeGpioSet(MOTOR_AIN2_PIN, 0);
@@ -74,6 +201,10 @@ private:
     }
 
     void MotorForward() {
+        if (!motor_power_enabled_) {
+            snprintf(last_status_, sizeof(last_status_), "Motor OFF");
+            return;
+        }
         SafeGpioSet(MOTOR_STBY_PIN, 1);
         SafeGpioSet(MOTOR_AIN1_PIN, 1);
         SafeGpioSet(MOTOR_AIN2_PIN, 0);
@@ -83,6 +214,10 @@ private:
     }
 
     void MotorBackward() {
+        if (!motor_power_enabled_) {
+            snprintf(last_status_, sizeof(last_status_), "Motor OFF");
+            return;
+        }
         SafeGpioSet(MOTOR_STBY_PIN, 1);
         SafeGpioSet(MOTOR_AIN1_PIN, 0);
         SafeGpioSet(MOTOR_AIN2_PIN, 1);
@@ -92,6 +227,10 @@ private:
     }
 
     void MotorTurnLeft() {
+        if (!motor_power_enabled_) {
+            snprintf(last_status_, sizeof(last_status_), "Motor OFF");
+            return;
+        }
         SafeGpioSet(MOTOR_STBY_PIN, 1);
         SafeGpioSet(MOTOR_AIN1_PIN, 0);
         SafeGpioSet(MOTOR_AIN2_PIN, 1);
@@ -101,6 +240,10 @@ private:
     }
 
     void MotorTurnRight() {
+        if (!motor_power_enabled_) {
+            snprintf(last_status_, sizeof(last_status_), "Motor OFF");
+            return;
+        }
         SafeGpioSet(MOTOR_STBY_PIN, 1);
         SafeGpioSet(MOTOR_AIN1_PIN, 1);
         SafeGpioSet(MOTOR_AIN2_PIN, 0);
@@ -183,10 +326,16 @@ private:
                 self->MotorStop();
                 snprintf(self->last_status_, sizeof(self->last_status_), "Touch Stop");
                 vTaskDelay(pdMS_TO_TICKS(250));
+            } else if (!self->motor_power_enabled_) {
+                vTaskDelay(pdMS_TO_TICKS(150));
             } else if (!self->auto_drive_enabled_) {
                 if (self->last_manual_cmd_us_ > 0 &&
                     strcmp(self->last_status_, "Stopped") != 0 &&
                     strcmp(self->last_status_, "Idle") != 0 &&
+                    strcmp(self->last_status_, "Motor OFF") != 0 &&
+                    strcmp(self->last_status_, "Motor ON (Ready)") != 0 &&
+                    strcmp(self->last_status_, "Flash ON") != 0 &&
+                    strcmp(self->last_status_, "Flash OFF") != 0 &&
                     strcmp(self->last_status_, "Touch Stop") != 0 &&
                     (esp_timer_get_time() - self->last_manual_cmd_us_) > 2000000LL) {
                     self->MotorStop();
@@ -213,6 +362,13 @@ private:
     }
 
     void InitRobotPins() {
+        SafeGpioSet(MOTOR_STBY_PIN, 0);
+        SafeGpioSet(MOTOR_AIN1_PIN, 0);
+        SafeGpioSet(MOTOR_AIN2_PIN, 0);
+        SafeGpioSet(MOTOR_BIN1_PIN, 0);
+        SafeGpioSet(MOTOR_BIN2_PIN, 0);
+        SafeGpioSet(SENSOR_US_TRIG_PIN, 0);
+
         uint64_t out_mask = 0;
         out_mask |= GpioMask(MOTOR_STBY_PIN);
         out_mask |= GpioMask(MOTOR_AIN1_PIN);
@@ -231,6 +387,12 @@ private:
             gpio_config(&out_conf);
         }
 
+        SafeGpioSet(MOTOR_STBY_PIN, 0);
+        SafeGpioSet(MOTOR_AIN1_PIN, 0);
+        SafeGpioSet(MOTOR_AIN2_PIN, 0);
+        SafeGpioSet(MOTOR_BIN1_PIN, 0);
+        SafeGpioSet(MOTOR_BIN2_PIN, 0);
+
         uint64_t in_mask = 0;
         in_mask |= GpioMask(SENSOR_IR_PIN);
         in_mask |= GpioMask(SENSOR_US_ECHO_PIN);
@@ -248,7 +410,6 @@ private:
             gpio_config(&in_conf);
         }
 
-        MotorStop();
         xTaskCreate(AutoDriveTask, "auto_drive", 4096, this, 4, &auto_drive_task_);
     }
 
@@ -260,27 +421,71 @@ private:
         bool touch = self->IsTouchPressed();
         bool chat_touch = self->IsChatTouchPressed();
 
-        char* html = static_cast<char*>(malloc(2048));
+        char* html = static_cast<char*>(malloc(4096));
         if (!html) {
             return ESP_ERR_NO_MEM;
         }
 
-        snprintf(html, 2048,
+        snprintf(html, 4096,
             "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-            "<title>ESP32-S3 Robot Control</title></head><body>"
+            "<title>ESP32-S3 Robot Control</title>"
+            "<style>"
+            "body{font-family:sans-serif;background:#111;color:#eee;text-align:center;margin:12px;}"
+            "button{padding:12px 18px;margin:4px;font-size:15px;border:none;border-radius:8px;background:#2b2f3a;color:#fff;}"
+            "button:active{background:#00a86b;}"
+            ".on{background:#1e8449;}"
+            ".off{background:#c0392b;}"
+            ".cam{width:320px;max-width:95vw;height:240px;background:#000;border:1px solid #333;border-radius:8px;object-fit:contain;margin-top:8px;}"
+            "</style></head><body>"
             "<h3>ESP32-S3 Robot Control</h3>"
-            "<p>Status: <b>%s</b> | Auto: <b>%s</b></p>"
-            "<p>US: <b>%.1f cm</b> | IR: <b>%s</b> | Radar: <b>%s</b> | StopTouch: <b>%s</b> | ChatTouch: <b>%s</b></p>"
-            "<button onclick=\"fetch('/cmd?go=fwd')\">Forward</button> "
-            "<button onclick=\"fetch('/cmd?go=back')\">Backward</button><br><br>"
-            "<button onclick=\"fetch('/cmd?go=left')\">Left</button> "
-            "<button onclick=\"fetch('/cmd?go=right')\">Right</button> "
-            "<button onclick=\"fetch('/cmd?go=stop')\">Stop</button><br><br>"
-            "<button onclick=\"fetch('/cmd?auto=1')\">Auto ON</button> "
-            "<button onclick=\"fetch('/cmd?auto=0')\">Auto OFF</button>"
-            "</body></html>",
+            "<p>Flash: <b id='fstat'>%s</b> | Motor: <b id='mstat'>%s</b> | Status: <b id='st'>%s</b></p>"
+            "<p>Auto: <b>%s</b> | Cam: <b>%s</b> | US: <b>%.1f cm</b> | IR: <b>%s</b> | Radar: <b>%s</b></p>"
+            "<p>StopTouch: <b>%s</b> | ChatTouch: <b>%s</b></p>"
+            "<div>"
+            "<button class='on' onclick=\"cmd('flash=on')\">Flash ON</button>"
+            "<button class='off' onclick=\"cmd('flash=off')\">Flash OFF</button>"
+            "</div>"
+            "<div>"
+            "<button class='on' onclick=\"cmd('motor=on')\">Motor ON</button>"
+            "<button class='off' onclick=\"cmd('motor=off')\">Motor OFF</button>"
+            "</div><br>"
+            "<div><img id='cam' class='cam' src='/capture' alt='Camera'></div>"
+            "<div>"
+            "<button onclick='snap()'>Capture</button>"
+            "<button id='liveBtn' onclick='toggleLive()'>Live ON</button>"
+            "</div><br>"
+            "<div><button onclick=\"cmd('go=fwd')\">Forward</button></div>"
+            "<div>"
+            "<button onclick=\"cmd('go=left')\">Left</button>"
+            "<button class='off' onclick=\"cmd('go=stop')\">Stop</button>"
+            "<button onclick=\"cmd('go=right')\">Right</button>"
+            "</div>"
+            "<div><button onclick=\"cmd('go=back')\">Backward</button></div><br>"
+            "<div>"
+            "<button onclick=\"cmd('auto=1')\">Auto ON</button>"
+            "<button onclick=\"cmd('auto=0')\">Auto OFF</button>"
+            "</div>"
+            "<script>"
+            "let timer=null;"
+            "function cmd(q){fetch('/cmd?'+q).then(r=>r.text()).then(t=>{"
+            "document.getElementById('st').innerText=t;"
+            "if(q==='flash=on')document.getElementById('fstat').innerText='ON';"
+            "if(q==='flash=off')document.getElementById('fstat').innerText='OFF';"
+            "if(q==='motor=on')document.getElementById('mstat').innerText='ON';"
+            "if(q==='motor=off')document.getElementById('mstat').innerText='OFF';"
+            "});}"
+            "function snap(){document.getElementById('cam').src='/capture?t='+Date.now();}"
+            "function toggleLive(){"
+            "const b=document.getElementById('liveBtn');"
+            "if(timer){clearInterval(timer);timer=null;b.innerText='Live ON';}"
+            "else{snap();timer=setInterval(snap,600);b.innerText='Live OFF';}"
+            "}"
+            "</script></body></html>",
+            self->flash_enabled_ ? "ON" : "OFF",
+            self->motor_power_enabled_ ? "ON" : "OFF",
             self->last_status_,
             self->auto_drive_enabled_ ? "ON" : "OFF",
+            self->camera_ready_ ? "READY" : "OFF",
             dist_cm,
             ir ? "BLOCK" : "CLEAR",
             radar ? "MOTION" : "NONE",
@@ -293,13 +498,50 @@ private:
         return err;
     }
 
+    static esp_err_t CaptureGetHandler(httpd_req_t* req) {
+        CompactWifiBoardS3Cam* self = static_cast<CompactWifiBoardS3Cam*>(req->user_ctx);
+        if (!self->camera_ready_) {
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Camera not initialized");
+            return ESP_FAIL;
+        }
+
+        camera_fb_t* fb = esp_camera_fb_get();
+        if (!fb) {
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Camera capture failed");
+            return ESP_FAIL;
+        }
+
+        httpd_resp_set_type(req, "image/jpeg");
+        httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+        esp_err_t res = httpd_resp_send(req, reinterpret_cast<const char*>(fb->buf), fb->len);
+        esp_camera_fb_return(fb);
+        return res;
+    }
+
     static esp_err_t CmdGetHandler(httpd_req_t* req) {
         CompactWifiBoardS3Cam* self = static_cast<CompactWifiBoardS3Cam*>(req->user_ctx);
         char query[128] = {0};
         if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
             char val[32] = {0};
+            if (httpd_query_key_value(query, "flash", val, sizeof(val)) == ESP_OK) {
+                if (strcmp(val, "on") == 0 || strcmp(val, "1") == 0) {
+                    self->SetFlashEnabled(true);
+                } else if (strcmp(val, "off") == 0 || strcmp(val, "0") == 0) {
+                    self->SetFlashEnabled(false);
+                }
+            }
+            if (httpd_query_key_value(query, "motor", val, sizeof(val)) == ESP_OK) {
+                if (strcmp(val, "on") == 0 || strcmp(val, "1") == 0) {
+                    self->SetMotorSystemEnabled(true);
+                } else if (strcmp(val, "off") == 0 || strcmp(val, "0") == 0) {
+                    self->SetMotorSystemEnabled(false);
+                }
+            }
             if (httpd_query_key_value(query, "auto", val, sizeof(val)) == ESP_OK) {
-                self->auto_drive_enabled_ = (strcmp(val, "1") == 0);
+                if (strcmp(val, "1") == 0 && !self->motor_power_enabled_) {
+                    self->SetMotorSystemEnabled(true);
+                }
+                self->auto_drive_enabled_ = (strcmp(val, "1") == 0) && self->motor_power_enabled_;
                 if (!self->auto_drive_enabled_) {
                     self->MotorStop();
                 }
@@ -314,7 +556,7 @@ private:
                 else self->MotorStop();
             }
         }
-        httpd_resp_send(req, "OK", HTTPD_RESP_USE_STRLEN);
+        httpd_resp_send(req, self->last_status_, HTTPD_RESP_USE_STRLEN);
         return ESP_OK;
     }
 
@@ -331,6 +573,12 @@ private:
                 .handler = RootGetHandler,
                 .user_ctx = this
             };
+            httpd_uri_t capture_uri = {
+                .uri = "/capture",
+                .method = HTTP_GET,
+                .handler = CaptureGetHandler,
+                .user_ctx = this
+            };
             httpd_uri_t cmd_uri = {
                 .uri = "/cmd",
                 .method = HTTP_GET,
@@ -338,13 +586,28 @@ private:
                 .user_ctx = this
             };
             httpd_register_uri_handler(server_, &root_uri);
+            httpd_register_uri_handler(server_, &capture_uri);
             httpd_register_uri_handler(server_, &cmd_uri);
-            ESP_LOGI(TAG, "Robot web control started on port 8080");
+            ESP_LOGI(TAG, "Robot web control + camera started on port 8080");
         }
     }
 
     void RegisterMcpTools() {
         auto& mcp_server = McpServer::GetInstance();
+
+        mcp_server.AddUserOnlyTool("self.robot.show_web",
+            "Show or open the robot web control and camera page URL so the user can control the robot from a browser. Call this when the user asks to show web, open web, or web control.",
+            PropertyList(),
+            [this](const PropertyList&) -> ReturnValue {
+                std::string ip = GetLocalIpString();
+                std::string url = "http://" + ip + ":8080/";
+                if (display_ != nullptr) {
+                    display_->ShowNotification(url.c_str(), 5000);
+                }
+                ESP_LOGI(TAG, "Web control URL: %s", url.c_str());
+                return url;
+            });
+
         mcp_server.AddUserOnlyTool("self.robot.move",
             "Move or turn the robot for a short duration (action: forward, backward, left, right, stop; ms: 100..2000)",
             PropertyList({
@@ -426,13 +689,23 @@ private:
             DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
     }
 
+protected:
+    virtual void OnNetworkConnected() override {
+        WifiBoard::OnNetworkConnected();
+        if (!services_started_) {
+            services_started_ = true;
+            RegisterMcpTools();
+            StartWebServer();
+        }
+    }
+
 public:
     CompactWifiBoardS3Cam() : boot_button_(BOOT_BUTTON_GPIO) {
+        InitFlashPin();
         InitRobotPins();
+        InitCamera();
         InitializeDisplay();
         InitializeButtons();
-        // RegisterMcpTools();
-        // StartWebServer();
     }
 
     virtual AudioCodec* GetAudioCodec() override {

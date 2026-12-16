@@ -1,75 +1,307 @@
 #include "wifi_board.h"
-#include "codecs/no_audio_codec.h"
+#include "config.h"
+#include "audio_codecs/no_audio_codec.h"
 #include "display/lcd_display.h"
 #include "system_reset.h"
 #include "application.h"
 #include "button.h"
-#include "config.h"
-#include "mcp_server.h"
-#include "lamp_controller.h"
 #include "led/single_led.h"
-#include "esp32_camera.h"
+#include "mcp_server.h"
+#include "assets/lang_config.h"
 
+#include <driver/gpio.h>
 #include <esp_log.h>
-#include <driver/i2c_master.h>
-#include <esp_lcd_panel_vendor.h>
-#include <esp_lcd_panel_io.h>
-#include <esp_lcd_panel_ops.h>
-#include <driver/spi_common.h>
+#include <esp_timer.h>
+#include <esp_http_server.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <cstring>
+#include <cstdio>
+#include <cstdlib>
 
-#if defined(LCD_TYPE_ILI9341_SERIAL)
-#include "esp_lcd_ili9341.h"
-#endif
-
-#if defined(LCD_TYPE_GC9A01_SERIAL)
-#include "esp_lcd_gc9a01.h"
-static const gc9a01_lcd_init_cmd_t gc9107_lcd_init_cmds[] = {
-    //  {cmd, { data }, data_size, delay_ms}
-    {0xfe, (uint8_t[]){0x00}, 0, 0},
-    {0xef, (uint8_t[]){0x00}, 0, 0},
-    {0xb0, (uint8_t[]){0xc0}, 1, 0},
-    {0xb1, (uint8_t[]){0x80}, 1, 0},
-    {0xb2, (uint8_t[]){0x27}, 1, 0},
-    {0xb3, (uint8_t[]){0x13}, 1, 0},
-    {0xb6, (uint8_t[]){0x19}, 1, 0},
-    {0xb7, (uint8_t[]){0x05}, 1, 0},
-    {0xac, (uint8_t[]){0xc8}, 1, 0},
-    {0xab, (uint8_t[]){0x0f}, 1, 0},
-    {0x3a, (uint8_t[]){0x05}, 1, 0},
-    {0xb4, (uint8_t[]){0x04}, 1, 0},
-    {0xa8, (uint8_t[]){0x08}, 1, 0},
-    {0xb8, (uint8_t[]){0x08}, 1, 0},
-    {0xea, (uint8_t[]){0x02}, 1, 0},
-    {0xe8, (uint8_t[]){0x2A}, 1, 0},
-    {0xe9, (uint8_t[]){0x47}, 1, 0},
-    {0xe7, (uint8_t[]){0x5f}, 1, 0},
-    {0xc6, (uint8_t[]){0x21}, 1, 0},
-    {0xc7, (uint8_t[]){0x15}, 1, 0},
-    {0xf0,
-    (uint8_t[]){0x1D, 0x38, 0x09, 0x4D, 0x92, 0x2F, 0x35, 0x52, 0x1E, 0x0C,
-                0x04, 0x12, 0x14, 0x1f},
-    14, 0},
-    {0xf1,
-    (uint8_t[]){0x16, 0x40, 0x1C, 0x54, 0xA9, 0x2D, 0x2E, 0x56, 0x10, 0x0D,
-                0x0C, 0x1A, 0x14, 0x1E},
-    14, 0},
-    {0xf4, (uint8_t[]){0x00, 0x00, 0xFF}, 3, 0},
-    {0xba, (uint8_t[]){0xFF, 0xFF}, 2, 0},
-};
-#endif
- 
 #define TAG "CompactWifiBoardS3Cam"
 
 class CompactWifiBoardS3Cam : public WifiBoard {
 private:
- 
     Button boot_button_;
-#ifndef CONFIG_BREAD_COMPACT_WIFI_CAM_DISABLE_LCD
-    LcdDisplay* display_;
-#endif
-    Esp32Camera* camera_;
+    LcdDisplay* display_ = nullptr;
+    httpd_handle_t server_ = nullptr;
+    TaskHandle_t auto_drive_task_ = nullptr;
 
-#ifndef CONFIG_BREAD_COMPACT_WIFI_CAM_DISABLE_LCD
+    volatile bool auto_drive_enabled_ = false;
+    volatile int current_speed_ = 180;
+    char last_status_[64] = "Idle";
+
+    static inline bool IsValidGpio(gpio_num_t pin) {
+        return pin != GPIO_NUM_NC && GPIO_IS_VALID_GPIO(pin);
+    }
+
+    static inline void SafeGpioSet(gpio_num_t pin, int level) {
+        if (IsValidGpio(pin)) {
+            gpio_set_level(pin, level);
+        }
+    }
+
+    static inline int SafeGpioGet(gpio_num_t pin, int fallback = 1) {
+        if (IsValidGpio(pin)) {
+            return gpio_get_level(pin);
+        }
+        return fallback;
+    }
+
+    void MotorStop() {
+        SafeGpioSet(MOTOR_STBY_PIN, 1);
+        SafeGpioSet(MOTOR_AIN1_PIN, 0);
+        SafeGpioSet(MOTOR_AIN2_PIN, 0);
+        SafeGpioSet(MOTOR_BIN1_PIN, 0);
+        SafeGpioSet(MOTOR_BIN2_PIN, 0);
+        snprintf(last_status_, sizeof(last_status_), "Stopped");
+    }
+
+    void MotorForward() {
+        SafeGpioSet(MOTOR_STBY_PIN, 1);
+        SafeGpioSet(MOTOR_AIN1_PIN, 1);
+        SafeGpioSet(MOTOR_AIN2_PIN, 0);
+        SafeGpioSet(MOTOR_BIN1_PIN, 1);
+        SafeGpioSet(MOTOR_BIN2_PIN, 0);
+        snprintf(last_status_, sizeof(last_status_), "Forward");
+    }
+
+    void MotorBackward() {
+        SafeGpioSet(MOTOR_STBY_PIN, 1);
+        SafeGpioSet(MOTOR_AIN1_PIN, 0);
+        SafeGpioSet(MOTOR_AIN2_PIN, 1);
+        SafeGpioSet(MOTOR_BIN1_PIN, 0);
+        SafeGpioSet(MOTOR_BIN2_PIN, 1);
+        snprintf(last_status_, sizeof(last_status_), "Backward");
+    }
+
+    void MotorTurnLeft() {
+        SafeGpioSet(MOTOR_STBY_PIN, 1);
+        SafeGpioSet(MOTOR_AIN1_PIN, 0);
+        SafeGpioSet(MOTOR_AIN2_PIN, 1);
+        SafeGpioSet(MOTOR_BIN1_PIN, 1);
+        SafeGpioSet(MOTOR_BIN2_PIN, 0);
+        snprintf(last_status_, sizeof(last_status_), "Turn Left");
+    }
+
+    void MotorTurnRight() {
+        SafeGpioSet(MOTOR_STBY_PIN, 1);
+        SafeGpioSet(MOTOR_AIN1_PIN, 1);
+        SafeGpioSet(MOTOR_AIN2_PIN, 0);
+        SafeGpioSet(MOTOR_BIN1_PIN, 0);
+        SafeGpioSet(MOTOR_BIN2_PIN, 1);
+        snprintf(last_status_, sizeof(last_status_), "Turn Right");
+    }
+
+    float ReadUltrasonicCm() {
+        if (!IsValidGpio(SENSOR_US_TRIG_PIN) || !IsValidGpio(SENSOR_US_ECHO_PIN)) {
+            return 999.0f;
+        }
+
+        gpio_set_level(SENSOR_US_TRIG_PIN, 0);
+        esp_rom_delay_us(2);
+        gpio_set_level(SENSOR_US_TRIG_PIN, 1);
+        esp_rom_delay_us(10);
+        gpio_set_level(SENSOR_US_TRIG_PIN, 0);
+
+        int64_t start_wait = esp_timer_get_time();
+        while (gpio_get_level(SENSOR_US_ECHO_PIN) == 0) {
+            if ((esp_timer_get_time() - start_wait) > 30000) {
+                return 999.0f;
+            }
+        }
+
+        int64_t echo_start = esp_timer_get_time();
+        while (gpio_get_level(SENSOR_US_ECHO_PIN) == 1) {
+            if ((esp_timer_get_time() - echo_start) > 30000) {
+                return 999.0f;
+            }
+        }
+
+        int64_t duration_us = esp_timer_get_time() - echo_start;
+        return (duration_us * 0.0343f) / 2.0f;
+    }
+
+    bool IsIrObstacleDetected() {
+        if (!IsValidGpio(SENSOR_IR_PIN)) {
+            return false;
+        }
+        return gpio_get_level(SENSOR_IR_PIN) == 0;
+    }
+
+    static void AutoDriveTask(void* arg) {
+        CompactWifiBoardS3Cam* self = static_cast<CompactWifiBoardS3Cam*>(arg);
+        while (true) {
+            if (self->auto_drive_enabled_) {
+                float dist_cm = self->ReadUltrasonicCm();
+                bool ir_blocked = self->IsIrObstacleDetected();
+
+                if (ir_blocked || dist_cm < 20.0f) {
+                    self->MotorStop();
+                    vTaskDelay(pdMS_TO_TICKS(150));
+                    self->MotorBackward();
+                    vTaskDelay(pdMS_TO_TICKS(350));
+                    self->MotorTurnRight();
+                    vTaskDelay(pdMS_TO_TICKS(400));
+                    self->MotorStop();
+                } else {
+                    self->MotorForward();
+                }
+            }
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+    }
+
+    void InitRobotPins() {
+        uint64_t out_mask = 0;
+        if (IsValidGpio(MOTOR_STBY_PIN)) out_mask |= (1ULL << MOTOR_STBY_PIN);
+        if (IsValidGpio(MOTOR_AIN1_PIN)) out_mask |= (1ULL << MOTOR_AIN1_PIN);
+        if (IsValidGpio(MOTOR_AIN2_PIN)) out_mask |= (1ULL << MOTOR_AIN2_PIN);
+        if (IsValidGpio(MOTOR_BIN1_PIN)) out_mask |= (1ULL << MOTOR_BIN1_PIN);
+        if (IsValidGpio(MOTOR_BIN2_PIN)) out_mask |= (1ULL << MOTOR_BIN2_PIN);
+        if (IsValidGpio(SENSOR_US_TRIG_PIN)) out_mask |= (1ULL << SENSOR_US_TRIG_PIN);
+
+        if (out_mask != 0) {
+            gpio_config_t out_conf = {};
+            out_conf.pin_bit_mask = out_mask;
+            out_conf.mode = GPIO_MODE_OUTPUT;
+            out_conf.pull_up_en = GPIO_PULLUP_DISABLE;
+            out_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+            out_conf.intr_type = GPIO_INTR_DISABLE;
+            gpio_config(&out_conf);
+        }
+
+        uint64_t in_mask = 0;
+        if (IsValidGpio(SENSOR_IR_PIN)) in_mask |= (1ULL << SENSOR_IR_PIN);
+        if (IsValidGpio(SENSOR_US_ECHO_PIN)) in_mask |= (1ULL << SENSOR_US_ECHO_PIN);
+        if (IsValidGpio(SENSOR_RADAR_PIN)) in_mask |= (1ULL << SENSOR_RADAR_PIN);
+
+        if (in_mask != 0) {
+            gpio_config_t in_conf = {};
+            in_conf.pin_bit_mask = in_mask;
+            in_conf.mode = GPIO_MODE_INPUT;
+            in_conf.pull_up_en = GPIO_PULLUP_ENABLE;
+            in_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+            in_conf.intr_type = GPIO_INTR_DISABLE;
+            gpio_config(&in_conf);
+        }
+
+        MotorStop();
+        xTaskCreate(AutoDriveTask, "auto_drive", 4096, this, 4, &auto_drive_task_);
+    }
+
+    static esp_err_t RootGetHandler(httpd_req_t* req) {
+        CompactWifiBoardS3Cam* self = static_cast<CompactWifiBoardS3Cam*>(req->user_ctx);
+        char html[1024];
+        snprintf(html, sizeof(html),
+            "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>ESP32-S3 Robot Control</title></head><body>"
+            "<h3>ESP32-S3 Robot Control</h3>"
+            "<p>Status: <b>%s</b> | Auto: <b>%s</b></p>"
+            "<button onclick=\"fetch('/cmd?go=fwd')\">Forward</button> "
+            "<button onclick=\"fetch('/cmd?go=back')\">Backward</button><br><br>"
+            "<button onclick=\"fetch('/cmd?go=left')\">Left</button> "
+            "<button onclick=\"fetch('/cmd?go=right')\">Right</button> "
+            "<button onclick=\"fetch('/cmd?go=stop')\">Stop</button><br><br>"
+            "<button onclick=\"fetch('/cmd?auto=1')\">Auto ON</button> "
+            "<button onclick=\"fetch('/cmd?auto=0')\">Auto OFF</button>"
+            "</body></html>",
+            self->last_status_,
+            self->auto_drive_enabled_ ? "ON" : "OFF");
+        httpd_resp_set_type(req, "text/html");
+        return httpd_resp_send(req, html, HTTPD_RESP_USE_STRLEN);
+    }
+
+    static esp_err_t CmdGetHandler(httpd_req_t* req) {
+        CompactWifiBoardS3Cam* self = static_cast<CompactWifiBoardS3Cam*>(req->user_ctx);
+        char query[128] = {0};
+        if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+            char val[32] = {0};
+            if (httpd_query_key_value(query, "auto", val, sizeof(val)) == ESP_OK) {
+                self->auto_drive_enabled_ = (strcmp(val, "1") == 0);
+                if (!self->auto_drive_enabled_) {
+                    self->MotorStop();
+                }
+            }
+            if (httpd_query_key_value(query, "go", val, sizeof(val)) == ESP_OK) {
+                self->auto_drive_enabled_ = false;
+                if (strcmp(val, "fwd") == 0) self->MotorForward();
+                else if (strcmp(val, "back") == 0) self->MotorBackward();
+                else if (strcmp(val, "left") == 0) self->MotorTurnLeft();
+                else if (strcmp(val, "right") == 0) self->MotorTurnRight();
+                else self->MotorStop();
+            }
+        }
+        httpd_resp_send(req, "OK", HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+
+    void StartWebServer() {
+        if (server_ != nullptr) {
+            return;
+        }
+        httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+        config.server_port = 8080;
+        if (httpd_start(&server_, &config) == ESP_OK) {
+            httpd_uri_t root_uri = {
+                .uri = "/",
+                .method = HTTP_GET,
+                .handler = RootGetHandler,
+                .user_ctx = this
+            };
+            httpd_uri_t cmd_uri = {
+                .uri = "/cmd",
+                .method = HTTP_GET,
+                .handler = CmdGetHandler,
+                .user_ctx = this
+            };
+            httpd_register_uri_handler(server_, &root_uri);
+            httpd_register_uri_handler(server_, &cmd_uri);
+            ESP_LOGI(TAG, "Robot web control started on port 8080");
+        }
+    }
+
+    void RegisterMcpTools() {
+        auto& mcp_server = McpServer::GetInstance();
+        mcp_server.AddUserOnlyTool("self.robot.move",
+            "Move or turn the robot for a short duration (action: forward, backward, left, right, stop; ms: 100..2000)",
+            PropertyList({
+                Property("action", kPropertyTypeString),
+                Property("ms", kPropertyTypeInteger, 400)
+            }),
+            [this](const PropertyList& properties) -> ReturnValue {
+                std::string action = properties["action"].value<std::string>();
+                int ms = properties["ms"].value<int>();
+                if (ms < 100) ms = 100;
+                if (ms > 2000) ms = 2000;
+
+                auto_drive_enabled_ = false;
+                if (action == "forward") MotorForward();
+                else if (action == "backward") MotorBackward();
+                else if (action == "left") MotorTurnLeft();
+                else if (action == "right") MotorTurnRight();
+                else {
+                    MotorStop();
+                    return true;
+                }
+
+                vTaskDelay(pdMS_TO_TICKS(ms));
+                MotorStop();
+                return true;
+            });
+    }
+
+    void InitializeButtons() {
+        boot_button_.OnClick([this]() {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateStarting && !IsNetworkReady()) {
+                ResetWifiConfiguration();
+            }
+            app.ToggleChatState();
+        });
+    }
+
     void InitializeSpi() {
         spi_bus_config_t buscfg = {};
         buscfg.mosi_io_num = DISPLAY_MOSI_PIN;
@@ -78,146 +310,76 @@ private:
         buscfg.quadwp_io_num = GPIO_NUM_NC;
         buscfg.quadhd_io_num = GPIO_NUM_NC;
         buscfg.max_transfer_sz = DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t);
-        ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST, &buscfg, SPI_DMA_CH_AUTO));
+        ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO));
     }
 
-    void InitializeLcdDisplay() {
+    void InitializeDisplay() {
+        InitializeSpi();
+
         esp_lcd_panel_io_handle_t panel_io = nullptr;
         esp_lcd_panel_handle_t panel = nullptr;
-        // 液晶屏控制IO初始化
-        ESP_LOGD(TAG, "Install panel IO");
+
         esp_lcd_panel_io_spi_config_t io_config = {};
         io_config.cs_gpio_num = DISPLAY_CS_PIN;
         io_config.dc_gpio_num = DISPLAY_DC_PIN;
-        io_config.spi_mode = DISPLAY_SPI_MODE;
+        io_config.spi_mode = 3;
         io_config.pclk_hz = 40 * 1000 * 1000;
         io_config.trans_queue_depth = 10;
         io_config.lcd_cmd_bits = 8;
         io_config.lcd_param_bits = 8;
-        ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(SPI3_HOST, &io_config, &panel_io));
+        ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(SPI2_HOST, &io_config, &panel_io));
 
-        // 初始化液晶屏驱动芯片
-        ESP_LOGD(TAG, "Install LCD driver");
         esp_lcd_panel_dev_config_t panel_config = {};
         panel_config.reset_gpio_num = DISPLAY_RST_PIN;
-        panel_config.rgb_ele_order = DISPLAY_RGB_ORDER;
+        panel_config.rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB;
         panel_config.bits_per_pixel = 16;
-#if defined(LCD_TYPE_ILI9341_SERIAL)
-        ESP_ERROR_CHECK(esp_lcd_new_panel_ili9341(panel_io, &panel_config, &panel));
-#elif defined(LCD_TYPE_GC9A01_SERIAL)
-        ESP_ERROR_CHECK(esp_lcd_new_panel_gc9a01(panel_io, &panel_config, &panel));
-        gc9a01_vendor_config_t gc9107_vendor_config = {
-            .init_cmds = gc9107_lcd_init_cmds,
-            .init_cmds_size = sizeof(gc9107_lcd_init_cmds) / sizeof(gc9a01_lcd_init_cmd_t),
-        };        
-#else
         ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(panel_io, &panel_config, &panel));
-#endif
-        
-        esp_lcd_panel_reset(panel);
 
-        esp_lcd_panel_init(panel);
-        esp_lcd_panel_invert_color(panel, DISPLAY_INVERT_COLOR);
-        esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY);
-        esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
-#ifdef  LCD_TYPE_GC9A01_SERIAL
-        panel_config.vendor_config = &gc9107_vendor_config;
-#endif
+        ESP_ERROR_CHECK(esp_lcd_panel_reset(panel));
+        ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
+        ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel, true));
+        ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY));
+        ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y));
+        ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, true));
+
         display_ = new SpiLcdDisplay(panel_io, panel,
-                                    DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
-    }
-
-#endif
-
-    void InitializeCamera() {
-        camera_config_t config = {};
-        config.pin_d0 = CAMERA_PIN_D0;
-        config.pin_d1 = CAMERA_PIN_D1;
-        config.pin_d2 = CAMERA_PIN_D2;
-        config.pin_d3 = CAMERA_PIN_D3;
-        config.pin_d4 = CAMERA_PIN_D4;
-        config.pin_d5 = CAMERA_PIN_D5;
-        config.pin_d6 = CAMERA_PIN_D6;
-        config.pin_d7 = CAMERA_PIN_D7;
-        config.pin_xclk = CAMERA_PIN_XCLK;
-        config.pin_pclk = CAMERA_PIN_PCLK;
-        config.pin_vsync = CAMERA_PIN_VSYNC;
-        config.pin_href = CAMERA_PIN_HREF;
-        config.pin_sccb_sda = CAMERA_PIN_SIOD;
-        config.pin_sccb_scl = CAMERA_PIN_SIOC;
-        config.sccb_i2c_port = 0;
-        config.pin_pwdn = CAMERA_PIN_PWDN;
-        config.pin_reset = CAMERA_PIN_RESET;
-        config.xclk_freq_hz = XCLK_FREQ_HZ;
-        config.pixel_format = PIXFORMAT_RGB565;
-        config.frame_size = FRAMESIZE_VGA;
-        config.jpeg_quality = 12;
-        config.fb_count = 1;
-        config.fb_location = CAMERA_FB_IN_PSRAM;
-        config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
-        camera_ = new Esp32Camera(config);
-    }
-
-    void InitializeButtons() {
-        boot_button_.OnClick([this]() {
-            auto& app = Application::GetInstance();
-            if (app.GetDeviceState() == kDeviceStateStarting) {
-                EnterWifiConfigMode();
-                return;
-            }
-            app.ToggleChatState();
-        });
+            DISPLAY_WIDTH, DISPLAY_HEIGHT, 0, 0,
+            DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
     }
 
 public:
-    CompactWifiBoardS3Cam() :
-        boot_button_(BOOT_BUTTON_GPIO) {
-#ifndef CONFIG_BREAD_COMPACT_WIFI_CAM_DISABLE_LCD
-        InitializeSpi();
-        InitializeLcdDisplay();
-#endif
+    CompactWifiBoardS3Cam() : boot_button_(BOOT_BUTTON_GPIO) {
+        InitRobotPins();
+        InitializeDisplay();
         InitializeButtons();
-        InitializeCamera();
-#ifndef CONFIG_BREAD_COMPACT_WIFI_CAM_DISABLE_LCD
-        if (DISPLAY_BACKLIGHT_PIN != GPIO_NUM_NC) {
-            GetBacklight()->RestoreBrightness();
-        }
-#endif
-
-    }
-
-    virtual Led* GetLed() override {
-        static SingleLed led(BUILTIN_LED_GPIO);
-        return &led;
+        RegisterMcpTools();
+        StartWebServer();
     }
 
     virtual AudioCodec* GetAudioCodec() override {
 #ifdef AUDIO_I2S_METHOD_SIMPLEX
-        static NoAudioCodecSimplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
-            AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_SPK_GPIO_LRCK, AUDIO_I2S_SPK_GPIO_DOUT, AUDIO_I2S_MIC_GPIO_SCK, AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_MIC_GPIO_DIN);
+        static NoAudioCodecSimplex audio_codec(
+            AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
+            AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_SPK_GPIO_LRCK, AUDIO_I2S_SPK_GPIO_DOUT,
+            AUDIO_I2S_MIC_GPIO_SCK, AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_MIC_GPIO_DIN);
 #else
-        static NoAudioCodecDuplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
+        static NoAudioCodecDuplex audio_codec(
+            AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
             AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN);
 #endif
         return &audio_codec;
     }
 
-#ifndef CONFIG_BREAD_COMPACT_WIFI_CAM_DISABLE_LCD
     virtual Display* GetDisplay() override {
         return display_;
     }
 
     virtual Backlight* GetBacklight() override {
-        if (DISPLAY_BACKLIGHT_PIN != GPIO_NUM_NC) {
+        if (IsValidGpio(DISPLAY_BACKLIGHT_PIN)) {
             static PwmBacklight backlight(DISPLAY_BACKLIGHT_PIN, DISPLAY_BACKLIGHT_OUTPUT_INVERT);
             return &backlight;
         }
         return nullptr;
-    }
-#endif
-
-    virtual Camera* GetCamera() override {
-        return camera_;
     }
 };
 

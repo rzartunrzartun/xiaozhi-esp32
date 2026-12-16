@@ -1,6 +1,6 @@
-﻿#include "wifi_board.h"
+#include "wifi_board.h"
 #include "config.h"
-#include "audio_codecs/no_audio_codec.h"
+#include "codecs/no_audio_codec.h"
 #include "display/lcd_display.h"
 #include "system_reset.h"
 #include "application.h"

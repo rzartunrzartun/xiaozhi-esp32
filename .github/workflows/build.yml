@@ -1,4 +1,4 @@
-name: Build Boards
+Name: Build Boards
 
 on:
   workflow_dispatch:
@@ -96,11 +96,3 @@ jobs:
           name: xiaozhi_${{ matrix.ci_name || matrix.full_name }}_${{ github.sha }}
           path: build/merged-binary.bin
           if-no-files-found: error
-```[cite: 10]
-
-### လုပ်ရမယ့်အဆင့်
-* `build.yml` ကို အပေါ်က code အတိုင်း ပြင်ပြီး **Commit changes** နှိပ်ပါ[cite: 10]။
-* **Actions** tab ထဲမှာ **Run workflow** ကို နှိပ်ပါ[cite: 9]။
-* ပြီးသွားရင် run summary ထဲက **Artifacts** မှာ `merged-binary.bin` ကို ဒေါင်းလုတ်ဆွဲပါ[cite: 10]။
-
-Run လိုက်တဲ့အခါ error တက်ရင် error line ကို ပြပါ[cite: 10]။

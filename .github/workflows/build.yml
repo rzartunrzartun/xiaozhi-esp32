@@ -30,31 +30,8 @@ jobs:
         name: Select target board variant
         shell: bash
         run: |
-          python - <<'EOF' > "$RUNNER_TEMP/variants.json"
-          import json, subprocess
-
-          out = subprocess.check_output(
-              ["python", "scripts/build.py", "--list-variants"], text=True
-          )
-          try:
-              data = json.loads(out)
-              items = data if isinstance(data, list) else data.get("variants", [])
-              matched = [
-                  v for v in items
-                  if v.get("board") == "bread-compact-wifi-s3cam"
-                  or "s3cam" in str(v.get("name", "")).lower()
-                  or "s3cam" in str(v.get("full_name", "")).lower()
-              ]
-          except Exception:
-              matched = []
-
-          if not matched:
-              matched = [{
-                  "board": "bread-compact-wifi-s3cam",
-                  "name": "bread-compact-wifi-s3cam"
-              }]
-
-          print(json.dumps(matched))
+          cat <<'EOF' > "$RUNNER_TEMP/variants.json"
+          [{"board": "bread-compact-wifi-s3cam", "name": "bread-compact-wifi-s3cam"}]
           EOF
           {
             printf 'variants='

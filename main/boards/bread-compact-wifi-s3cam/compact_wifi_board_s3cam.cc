@@ -35,7 +35,14 @@ private:
     char last_status_[64] = "Idle";
 
     static inline bool IsValidGpio(gpio_num_t pin) {
-        return pin != GPIO_NUM_NC && GPIO_IS_VALID_GPIO(pin);
+        return pin != GPIO_NUM_NC && pin >= GPIO_NUM_0 && GPIO_IS_VALID_GPIO(pin);
+    }
+
+    static inline uint64_t GpioMask(gpio_num_t pin) {
+        if (!IsValidGpio(pin)) {
+            return 0ULL;
+        }
+        return (1ULL << static_cast<int>(pin));
     }
 
     static inline void SafeGpioSet(gpio_num_t pin, int level) {
@@ -157,12 +164,12 @@ private:
 
     void InitRobotPins() {
         uint64_t out_mask = 0;
-        if (IsValidGpio(MOTOR_STBY_PIN)) out_mask |= (1ULL << MOTOR_STBY_PIN);
-        if (IsValidGpio(MOTOR_AIN1_PIN)) out_mask |= (1ULL << MOTOR_AIN1_PIN);
-        if (IsValidGpio(MOTOR_AIN2_PIN)) out_mask |= (1ULL << MOTOR_AIN2_PIN);
-        if (IsValidGpio(MOTOR_BIN1_PIN)) out_mask |= (1ULL << MOTOR_BIN1_PIN);
-        if (IsValidGpio(MOTOR_BIN2_PIN)) out_mask |= (1ULL << MOTOR_BIN2_PIN);
-        if (IsValidGpio(SENSOR_US_TRIG_PIN)) out_mask |= (1ULL << SENSOR_US_TRIG_PIN);
+        out_mask |= GpioMask(MOTOR_STBY_PIN);
+        out_mask |= GpioMask(MOTOR_AIN1_PIN);
+        out_mask |= GpioMask(MOTOR_AIN2_PIN);
+        out_mask |= GpioMask(MOTOR_BIN1_PIN);
+        out_mask |= GpioMask(MOTOR_BIN2_PIN);
+        out_mask |= GpioMask(SENSOR_US_TRIG_PIN);
 
         if (out_mask != 0) {
             gpio_config_t out_conf = {};
@@ -175,9 +182,9 @@ private:
         }
 
         uint64_t in_mask = 0;
-        if (IsValidGpio(SENSOR_IR_PIN)) in_mask |= (1ULL << SENSOR_IR_PIN);
-        if (IsValidGpio(SENSOR_US_ECHO_PIN)) in_mask |= (1ULL << SENSOR_US_ECHO_PIN);
-        if (IsValidGpio(SENSOR_RADAR_PIN)) in_mask |= (1ULL << SENSOR_RADAR_PIN);
+        in_mask |= GpioMask(SENSOR_IR_PIN);
+        in_mask |= GpioMask(SENSOR_US_ECHO_PIN);
+        in_mask |= GpioMask(SENSOR_RADAR_PIN);
 
         if (in_mask != 0) {
             gpio_config_t in_conf = {};
@@ -297,7 +304,7 @@ private:
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
-            if (app.GetDeviceState() == kDeviceStateStarting && !IsNetworkReady()) {
+            if (app.GetDeviceState() == kDeviceStateStarting && !WifiBoard::IsNetworkReady()) {
                 ResetWifiConfiguration();
             }
             app.ToggleChatState();

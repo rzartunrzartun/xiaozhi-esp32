@@ -59,7 +59,41 @@
 #define AUDIO_I2S_MIC_GPIO_DIN  GPIO_NUM_48   // SD
 
 // ==========================================
-// 5. Boot Button
+// 5. Camera (OV3660), Flash & SD Card (SPI)
+// Kept NC by default to avoid pin conflicts on ESP32-S3 N16R8
+// (Avoid GPIO35-37 used by Octal PSRAM).
+// ==========================================
+#define CAMERA_PIN_PWDN         GPIO_NUM_NC
+#define CAMERA_PIN_RESET        GPIO_NUM_NC
+#define CAMERA_PIN_XCLK         GPIO_NUM_NC
+#define CAMERA_PIN_SIOD         GPIO_NUM_NC
+#define CAMERA_PIN_SIOC         GPIO_NUM_NC
+#define CAMERA_PIN_Y9           GPIO_NUM_NC
+#define CAMERA_PIN_Y8           GPIO_NUM_NC
+#define CAMERA_PIN_Y7           GPIO_NUM_NC
+#define CAMERA_PIN_Y6           GPIO_NUM_NC
+#define CAMERA_PIN_Y5           GPIO_NUM_NC
+#define CAMERA_PIN_Y4           GPIO_NUM_NC
+#define CAMERA_PIN_Y3           GPIO_NUM_NC
+#define CAMERA_PIN_Y2           GPIO_NUM_NC
+#define CAMERA_PIN_VSYNC        GPIO_NUM_NC
+#define CAMERA_PIN_HREF         GPIO_NUM_NC
+#define CAMERA_PIN_PCLK         GPIO_NUM_NC
+
+#define CAMERA_PIN_D0           CAMERA_PIN_Y2
+#define CAMERA_PIN_D1           CAMERA_PIN_Y3
+#define CAMERA_PIN_D2           CAMERA_PIN_Y4
+#define CAMERA_PIN_D3           CAMERA_PIN_Y5
+#define CAMERA_PIN_D4           CAMERA_PIN_Y6
+#define CAMERA_PIN_D5           CAMERA_PIN_Y7
+#define CAMERA_PIN_D6           CAMERA_PIN_Y8
+#define CAMERA_PIN_D7           CAMERA_PIN_Y9
+
+#define CAMERA_FLASH_PIN        GPIO_NUM_NC
+#define SD_CARD_CS_PIN          GPIO_NUM_NC
+
+// ==========================================
+// 6. Boot Button
 // ==========================================
 #define BOOT_BUTTON_GPIO        GPIO_NUM_0
 

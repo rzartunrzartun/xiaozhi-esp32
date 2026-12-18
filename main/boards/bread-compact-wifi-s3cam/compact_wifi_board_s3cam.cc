@@ -40,6 +40,10 @@
 #define SENSOR_CHAT_TOUCH_PIN GPIO_NUM_NC
 #endif
 
+#ifndef SENSOR_RADAR_PIN
+#define SENSOR_RADAR_PIN GPIO_NUM_NC
+#endif
+
 #ifndef CAMERA_FLASH_PIN
 #define CAMERA_FLASH_PIN GPIO_NUM_NC
 #endif
@@ -61,7 +65,7 @@ private:
     int capture_index_ = 0;
 
     volatile bool flash_enabled_ = false;
-    volatile bool motor_power_enabled_ = true;
+    volatile bool motor_power_enabled_ = false;
     volatile bool auto_drive_enabled_ = false;
     volatile int current_speed_ = 180;
     volatile int64_t last_manual_cmd_us_ = 0;
@@ -103,8 +107,8 @@ private:
     }
 
     void InitFlashPin() {
+        flash_enabled_ = false;
         if (!IsValidGpio(CAMERA_FLASH_PIN)) {
-            flash_enabled_ = false;
             return;
         }
         SafeGpioSet(CAMERA_FLASH_PIN, 0);
@@ -119,14 +123,25 @@ private:
         flash_enabled_ = false;
     }
 
-    void SetFlashEnabled(bool enabled) {
-        flash_enabled_ = enabled;
-        if (!IsValidGpio(CAMERA_FLASH_PIN)) {
-            snprintf(last_status_, sizeof(last_status_), enabled ? "Flash ON (No Pin)" : "Flash OFF");
-            return;
+    void InitMicPinGuard() {
+        if (IsValidGpio(AUDIO_I2S_MIC_GPIO_DIN)) {
+            gpio_config_t mic_conf = {};
+            mic_conf.pin_bit_mask = GpioMask(AUDIO_I2S_MIC_GPIO_DIN);
+            mic_conf.mode = GPIO_MODE_INPUT;
+            mic_conf.pull_up_en = GPIO_PULLUP_DISABLE;
+            mic_conf.pull_down_en = GPIO_PULLDOWN_ENABLE;
+            mic_conf.intr_type = GPIO_INTR_DISABLE;
+            gpio_config(&mic_conf);
         }
-        SafeGpioSet(CAMERA_FLASH_PIN, enabled ? 1 : 0);
-        snprintf(last_status_, sizeof(last_status_), enabled ? "Flash ON" : "Flash OFF");
+    }
+
+    void SetFlashEnabled(bool enabled) {
+        (void)enabled;
+        flash_enabled_ = false;
+        if (IsValidGpio(CAMERA_FLASH_PIN)) {
+            SafeGpioSet(CAMERA_FLASH_PIN, 0);
+        }
+        snprintf(last_status_, sizeof(last_status_), "Flash OFF");
     }
 
     void InitSdCard() {
@@ -280,7 +295,9 @@ private:
         SafeGpioSet(MOTOR_AIN2_PIN, 0);
         SafeGpioSet(MOTOR_BIN1_PIN, 0);
         SafeGpioSet(MOTOR_BIN2_PIN, 0);
-        snprintf(last_status_, sizeof(last_status_), "Stopped");
+        if (!auto_drive_enabled_) {
+            snprintf(last_status_, sizeof(last_status_), "Stopped");
+        }
     }
 
     void MotorForward() {
@@ -293,7 +310,7 @@ private:
         SafeGpioSet(MOTOR_AIN2_PIN, 0);
         SafeGpioSet(MOTOR_BIN1_PIN, 1);
         SafeGpioSet(MOTOR_BIN2_PIN, 0);
-        snprintf(last_status_, sizeof(last_status_), "Forward");
+        snprintf(last_status_, sizeof(last_status_), auto_drive_enabled_ ? "Auto Forward" : "Forward");
     }
 
     void MotorBackward() {
@@ -306,7 +323,7 @@ private:
         SafeGpioSet(MOTOR_AIN2_PIN, 1);
         SafeGpioSet(MOTOR_BIN1_PIN, 0);
         SafeGpioSet(MOTOR_BIN2_PIN, 1);
-        snprintf(last_status_, sizeof(last_status_), "Backward");
+        snprintf(last_status_, sizeof(last_status_), auto_drive_enabled_ ? "Auto Backward" : "Backward");
     }
 
     void MotorTurnLeft() {
@@ -319,7 +336,7 @@ private:
         SafeGpioSet(MOTOR_AIN2_PIN, 1);
         SafeGpioSet(MOTOR_BIN1_PIN, 1);
         SafeGpioSet(MOTOR_BIN2_PIN, 0);
-        snprintf(last_status_, sizeof(last_status_), "Turn Left");
+        snprintf(last_status_, sizeof(last_status_), auto_drive_enabled_ ? "Auto Left" : "Turn Left");
     }
 
     void MotorTurnRight() {
@@ -332,7 +349,7 @@ private:
         SafeGpioSet(MOTOR_AIN2_PIN, 0);
         SafeGpioSet(MOTOR_BIN1_PIN, 0);
         SafeGpioSet(MOTOR_BIN2_PIN, 1);
-        snprintf(last_status_, sizeof(last_status_), "Turn Right");
+        snprintf(last_status_, sizeof(last_status_), auto_drive_enabled_ ? "Auto Right" : "Turn Right");
     }
 
     float ReadUltrasonicCm() {
@@ -412,55 +429,54 @@ private:
         while (true) {
             self->StartNetworkServicesIfReady();
 
-            bool chat_touch_now = self->IsChatTouchPressed();
-            if (chat_touch_now && !chat_touch_prev) {
-                Application::GetInstance().ToggleChatState();
-                vTaskDelay(pdMS_TO_TICKS(200));
+            if (IsValidGpio(SENSOR_CHAT_TOUCH_PIN)) {
+                bool chat_touch_now = self->IsChatTouchPressed();
+                if (chat_touch_now && !chat_touch_prev) {
+                    Application::GetInstance().ToggleChatState();
+                    vTaskDelay(pdMS_TO_TICKS(200));
+                }
+                chat_touch_prev = chat_touch_now;
             }
-            chat_touch_prev = chat_touch_now;
 
-            if (self->IsTouchPressed()) {
-                self->auto_drive_enabled_ = false;
-                self->MotorStop();
-                snprintf(self->last_status_, sizeof(self->last_status_), "Touch Stop");
-                vTaskDelay(pdMS_TO_TICKS(250));
-            } else if (!self->motor_power_enabled_) {
-                vTaskDelay(pdMS_TO_TICKS(150));
-            } else if (!self->auto_drive_enabled_) {
+            if (!self->auto_drive_enabled_) {
                 if (self->last_manual_cmd_us_ > 0 &&
-                    strcmp(self->last_status_, "Stopped") != 0 &&
-                    strcmp(self->last_status_, "Idle") != 0 &&
-                    strcmp(self->last_status_, "Motor OFF") != 0 &&
-                    strcmp(self->last_status_, "Motor ON (Ready)") != 0 &&
-                    strcmp(self->last_status_, "Flash ON") != 0 &&
-                    strcmp(self->last_status_, "Flash OFF") != 0 &&
-                    strcmp(self->last_status_, "Flash ON (No Pin)") != 0 &&
-                    strcmp(self->last_status_, "Touch Stop") != 0 &&
                     (esp_timer_get_time() - self->last_manual_cmd_us_) > 2000000LL) {
                     self->MotorStop();
                     self->last_manual_cmd_us_ = 0;
                 }
+                vTaskDelay(pdMS_TO_TICKS(150));
             } else {
+                if (!self->motor_power_enabled_) {
+                    self->SetMotorSystemEnabled(true);
+                }
+
                 float dist_cm = self->ReadUltrasonicCm();
                 bool ir_blocked = self->IsIrObstacleDetected();
+                bool has_valid_us = (dist_cm > 2.0f && dist_cm < 20.0f);
 
-                if (ir_blocked || dist_cm < 20.0f) {
+                if (ir_blocked || has_valid_us) {
                     self->MotorStop();
                     vTaskDelay(pdMS_TO_TICKS(150));
+                    if (!self->auto_drive_enabled_) continue;
                     self->MotorBackward();
                     vTaskDelay(pdMS_TO_TICKS(350));
+                    if (!self->auto_drive_enabled_) continue;
                     self->MotorTurnRight();
                     vTaskDelay(pdMS_TO_TICKS(400));
                     self->MotorStop();
                 } else {
                     self->MotorForward();
                 }
+                vTaskDelay(pdMS_TO_TICKS(120));
             }
-            vTaskDelay(pdMS_TO_TICKS(100));
         }
     }
 
     void InitRobotPins() {
+        auto_drive_enabled_ = false;
+        motor_power_enabled_ = false;
+        last_manual_cmd_us_ = 0;
+
         SafeGpioSet(MOTOR_STBY_PIN, 0);
         SafeGpioSet(MOTOR_AIN1_PIN, 0);
         SafeGpioSet(MOTOR_AIN2_PIN, 0);
@@ -503,13 +519,13 @@ private:
             gpio_config_t in_conf = {};
             in_conf.pin_bit_mask = in_mask;
             in_conf.mode = GPIO_MODE_INPUT;
-            in_conf.pull_up_en = GPIO_PULLUP_ENABLE;
+            in_conf.pull_up_en = GPIO_PULLUP_DISABLE;
             in_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
             in_conf.intr_type = GPIO_INTR_DISABLE;
             gpio_config(&in_conf);
         }
 
-        xTaskCreate(AutoDriveTask, "auto_drive", 4096, this, 4, &auto_drive_task_);
+        xTaskCreate(AutoDriveTask, "auto_drive", 4096, this, 2, &auto_drive_task_);
     }
 
     static esp_err_t RootGetHandler(httpd_req_t* req) {
@@ -538,8 +554,8 @@ private:
             "</style></head><body>"
             "<h3>ESP32-S3 Robot Control</h3>"
             "<p>Flash: <b id='fstat'>%s</b> | Motor: <b id='mstat'>%s</b> | Status: <b id='st'>%s</b></p>"
-            "<p>Auto: <b>%s</b> | Cam: <b>%s</b> | SD: <b>%s</b> | US: <b>%.1f cm</b> | IR: <b>%s</b> | Radar: <b>%s</b></p>"
-            "<p>StopTouch: <b>%s</b> | ChatTouch: <b>%s</b></p>"
+            "<p>Auto: <b id='astat'>%s</b> | Cam: <b>%s</b> | SD: <b>%s</b> | US: <b>%.1f cm</b></p>"
+            "<p>IR: <b>%s</b> | Radar: <b>%s</b> | StopTouch: <b>%s</b> | ChatTouch: <b>%s</b></p>"
             "<div>"
             "<button class='on' onclick=\"cmd('flash=on')\">Flash ON</button>"
             "<button class='off' onclick=\"cmd('flash=off')\">Flash OFF</button>"
@@ -568,10 +584,12 @@ private:
             "let timer=null;"
             "function cmd(q){fetch('/cmd?'+q).then(r=>r.text()).then(t=>{"
             "document.getElementById('st').innerText=t;"
-            "if(q==='flash=on')document.getElementById('fstat').innerText='ON';"
+            "if(q==='flash=on')document.getElementById('fstat').innerText='OFF';"
             "if(q==='flash=off')document.getElementById('fstat').innerText='OFF';"
             "if(q==='motor=on')document.getElementById('mstat').innerText='ON';"
-            "if(q==='motor=off')document.getElementById('mstat').innerText='OFF';"
+            "if(q==='motor=off'){document.getElementById('mstat').innerText='OFF';document.getElementById('astat').innerText='OFF';}"
+            "if(q==='auto=1'){document.getElementById('astat').innerText='ON';document.getElementById('mstat').innerText='ON';}"
+            "if(q==='auto=0')document.getElementById('astat').innerText='OFF';"
             "});}"
             "function snap(){document.getElementById('cam').src='/capture?t='+Date.now();}"
             "function toggleLive(){"
@@ -640,16 +658,23 @@ private:
                 }
             }
             if (httpd_query_key_value(query, "auto", val, sizeof(val)) == ESP_OK) {
-                if (strcmp(val, "1") == 0 && !self->motor_power_enabled_) {
-                    self->SetMotorSystemEnabled(true);
-                }
-                self->auto_drive_enabled_ = (strcmp(val, "1") == 0) && self->motor_power_enabled_;
-                if (!self->auto_drive_enabled_) {
+                if (strcmp(val, "1") == 0) {
+                    if (!self->motor_power_enabled_) {
+                        self->SetMotorSystemEnabled(true);
+                    }
+                    self->auto_drive_enabled_ = true;
+                    snprintf(self->last_status_, sizeof(self->last_status_), "Auto ON");
+                } else {
+                    self->auto_drive_enabled_ = false;
                     self->MotorStop();
+                    snprintf(self->last_status_, sizeof(self->last_status_), "Auto OFF");
                 }
             }
             if (httpd_query_key_value(query, "go", val, sizeof(val)) == ESP_OK) {
                 self->auto_drive_enabled_ = false;
+                if (!self->motor_power_enabled_) {
+                    self->SetMotorSystemEnabled(true);
+                }
                 self->MarkManualCommand();
                 if (strcmp(val, "fwd") == 0) self->MotorForward();
                 else if (strcmp(val, "back") == 0) self->MotorBackward();
@@ -723,6 +748,9 @@ private:
                 if (ms > 2000) ms = 2000;
 
                 auto_drive_enabled_ = false;
+                if (!motor_power_enabled_) {
+                    SetMotorSystemEnabled(true);
+                }
                 MarkManualCommand();
                 if (action == "forward") MotorForward();
                 else if (action == "backward") MotorBackward();
@@ -794,6 +822,7 @@ private:
 public:
     CompactWifiBoardS3Cam() : boot_button_(BOOT_BUTTON_GPIO) {
         InitFlashPin();
+        InitMicPinGuard();
         InitRobotPins();
         InitCamera();
         InitializeDisplay();
